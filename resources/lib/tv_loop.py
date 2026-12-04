@@ -82,6 +82,10 @@ _CACHING_WEDGE_GRACE_SEC = 120.0
 # every time it fires force_player_stop, and tv_loop trips if
 # isPlaying() is still True grace_sec past the most recent stamp.
 _FORCE_STOP_AT_KEY = "chaturbatetv_force_stop_at"
+# 0.7.66 media-progress signal, stamped by hls_proxy (another process): see
+# tv_classify.is_media_stalled and hls_proxy._note_segment_progress.
+_MEDIA_PROGRESS_AT_KEY = "chaturbatetv_media_progress_at"
+_STALE_CHUNKLIST_SINCE_KEY = "chaturbatetv_stale_chunklist_since"
 _STOP_WEDGE_GRACE_SEC = 30.0
 
 # v0.7.58 OUT-OF-LOOP progress watchdog. Every existing watchdog runs INSIDE
@@ -223,6 +227,18 @@ def _read_force_stop_at() -> float | None:
     try:
         import xbmcgui
         raw = xbmcgui.Window(10000).getProperty(_FORCE_STOP_AT_KEY)
+        if not raw:
+            return None
+        return float(raw)
+    except Exception:
+        return None
+
+
+def _read_float_prop(key: str) -> float | None:
+    """Read a Window(10000) float prop; None if missing/unparseable/no xbmcgui (0.7.66)."""
+    try:
+        import xbmcgui
+        raw = xbmcgui.Window(10000).getProperty(key)
         if not raw:
             return None
         return float(raw)
@@ -1307,6 +1323,9 @@ def tv_play(
                 # 2026-05-17 10:11-10:33 CDT, 6 streams killed in
                 # 22min before TV mode bailed via consecutive_stalls=5/5).
                 play_start_at: float = time.time()
+                # 0.7.66 media-stall watchdog: unpaused-time origin (moved to
+                # now while paused, so a resume gets a fresh window).
+                media_grace_from: float = play_start_at
                 while player.isPlaying():
                     if not _should_continue():
                         final_reason = "aborted"
@@ -1382,6 +1401,40 @@ def tv_play(
                             xbmcgui.Dialog().notification(
                                 "Chaturbate TV",
                                 "Stream stalled - moving on",
+                                xbmcgui.NOTIFICATION_INFO, 3000,
+                            )
+                        except Exception:  # noqa: S110 - best-effort
+                            pass
+                        break
+                    # 0.7.66 media-stall watchdog (2026-12-03 freeze): the
+                    # proxy says whether NEW segments still reach ISA and
+                    # whether it is feeding a cached chunklist. getTime()
+                    # kept advancing through that whole 10-min freeze.
+                    if is_paused:
+                        media_grace_from = now_ts
+                    media_stalled, media_why = tv_classify.is_media_stalled(
+                        media_progress_at=_read_float_prop(_MEDIA_PROGRESS_AT_KEY),
+                        stale_chunklist_since=_read_float_prop(_STALE_CHUNKLIST_SINCE_KEY),
+                        play_start_at=play_start_at,
+                        grace_from=media_grace_from,
+                        now=now_ts,
+                        is_paused=is_paused,
+                    )
+                    if media_stalled:
+                        _safe_log(
+                            f"tv_loop.tv_play: iter={iter_count} MEDIA-STALL "
+                            f"detected ({media_why}; getTime()={cur_pos:.1f}s); "
+                            f"firing stop"
+                        )
+                        player.stall_detected = True
+                        try:
+                            xbmc.executebuiltin("PlayerControl(Stop)")
+                        except Exception:  # noqa: S110 - best-effort
+                            pass
+                        try:
+                            xbmcgui.Dialog().notification(
+                                "Chaturbate TV",
+                                "Stream frozen - moving on",
                                 xbmcgui.NOTIFICATION_INFO, 3000,
                             )
                         except Exception:  # noqa: S110 - best-effort

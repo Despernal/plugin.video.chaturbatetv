@@ -58,6 +58,7 @@ import ssl
 import threading
 import time
 import zlib
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -209,7 +210,87 @@ class _State:
     # room, or None when the room is offline. Wired by playvid_resolver in
     # production; None keeps the pre-0.7.65 give-up behaviour.
     re_resolve: Callable[[], str | None] | None = None
+    # 0.7.66 media-progress signal (the 2026-12-03 freeze): names of the
+    # segments REALLY served (tier 1/2) recently, the wall-clock of the
+    # last NEW one, and since when ISA has been fed a CACHED chunklist.
+    # Mirrored into Window(10000) props for tv_loop (another process).
+    served_seg_names: deque[str] = field(default_factory=deque)
+    served_seg_set: set[str] = field(default_factory=set)
+    last_new_seg_at: float = 0.0
+    last_progress_stamp: float = 0.0
+    stale_chunklist_since: float | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+# --------------------------------------------------------------------------- #
+# 0.7.66 media-progress signal
+# --------------------------------------------------------------------------- #
+# 2026-12-03 17:17-17:27: CDN edge segment 502s + "chunklist FAIL -> serving
+# cached body" froze the picture ~10 min while Kodi said playing and getTime()
+# kept advancing, so tv_loop's getTime() watchdog never fired. Only the proxy
+# knows whether NEW media is reaching ISA, so it says so through two
+# Window(10000) props (tv_loop runs in a different Kodi process):
+#   _MEDIA_PROGRESS_AT_KEY     - wall-clock of the last NEW segment really
+#                                served (tier 1/2). Tier 3 re-serves the LAST
+#                                KNOWN segment under a new name: bytes flow,
+#                                the picture does not move, so it never counts.
+#   _STALE_CHUNKLIST_SINCE_KEY - since when ISA has been fed a CACHED
+#                                chunklist ("" = fresh again). The cache is a
+#                                reconnect BRIDGE (85b848d), not a way of life.
+# tv_classify.is_media_stalled() judges both.
+
+_MEDIA_PROGRESS_AT_KEY = "chaturbatetv_media_progress_at"
+_STALE_CHUNKLIST_SINCE_KEY = "chaturbatetv_stale_chunklist_since"
+_SERVED_SEG_MEMORY = 64          # names remembered to tell NEW from repeated
+_PROGRESS_STAMP_EVERY = 1.0      # seconds; one setProperty per second at most
+
+
+def _set_window_prop(key: str, value: str) -> None:
+    """Best-effort Window(10000) property write. Never raises (no xbmcgui in tests)."""
+    try:
+        import xbmcgui
+        xbmcgui.Window(10000).setProperty(key, value)
+    except Exception:  # noqa: S110 - best-effort signal
+        pass
+
+
+def _note_segment_progress(state: _State, seg_name: str, now: float) -> bool:
+    """Record a segment REALLY served (tier 1/2). True when ``seg_name`` is new,
+    i.e. real media progress; a repeat is not. Stamps the Window prop at most
+    once per ``_PROGRESS_STAMP_EVERY`` seconds."""
+    with state.lock:
+        if seg_name in state.served_seg_set:
+            return False
+        if len(state.served_seg_names) >= _SERVED_SEG_MEMORY:
+            state.served_seg_set.discard(state.served_seg_names.popleft())
+        state.served_seg_names.append(seg_name)
+        state.served_seg_set.add(seg_name)
+        state.last_new_seg_at = now
+        stamp = now - state.last_progress_stamp >= _PROGRESS_STAMP_EVERY
+        if stamp:
+            state.last_progress_stamp = now
+    if stamp:
+        _set_window_prop(_MEDIA_PROGRESS_AT_KEY, str(now))
+    return True
+
+
+def _note_chunklist_source(state: _State, *, fresh: bool, now: float) -> None:
+    """Track whether ISA is being fed a FRESH or a CACHED chunklist. The Window
+    prop changes only on a transition, and a stale run keeps its ORIGINAL start."""
+    with state.lock:
+        if fresh:
+            if state.stale_chunklist_since is None:
+                return
+            state.stale_chunklist_since = None
+            value = ""
+        else:
+            if state.stale_chunklist_since is not None:
+                return
+            state.stale_chunklist_since = now
+            value = str(now)
+    if not fresh:
+        _log(f"media-progress: serving a CACHED chunklist since {now:.0f} (upstream failing)")
+    _set_window_prop(_STALE_CHUNKLIST_SINCE_KEY, value)
 
 
 @dataclass
@@ -1103,6 +1184,7 @@ def _make_handler(host: str, port: int, state: _State,
                 with state.lock:
                     cached = state.chunklist_cache.get(name)
                 if cached:
+                    _note_chunklist_source(state, fresh=False, now=time.time())
                     self._send_body(cached, "application/vnd.apple.mpegurl")
                     return
                 self._send_body(_ENDLIST_BODY, "application/vnd.apple.mpegurl")
@@ -1137,6 +1219,7 @@ def _make_handler(host: str, port: int, state: _State,
                     cached = state.chunklist_cache.get(name)
                 if cached:
                     _log(f"handler: chunklist serving cached body name={name!r}")
+                    _note_chunklist_source(state, fresh=False, now=time.time())
                     self._send_body(cached, "application/vnd.apple.mpegurl")
                     return
                 # No cache + upstream failed = nothing real to serve.
@@ -1164,11 +1247,17 @@ def _make_handler(host: str, port: int, state: _State,
                         f"gen={gen_before}->{state.refresh_gen}; "
                         f"skipping harvest + cache write"
                     )
-                    self._send_body(payload, "application/vnd.apple.mpegurl")
-                    return
-                state.chunklist_cache[name] = payload
+                    refreshed_mid_fetch = True
+                else:
+                    refreshed_mid_fetch = False
+                    state.chunklist_cache[name] = payload
+            if refreshed_mid_fetch:           # skip harvest + cache write; the body itself is fresh
+                _note_chunklist_source(state, fresh=True, now=time.time())
+                self._send_body(payload, "application/vnd.apple.mpegurl")
+                return
             _harvest_segment_maps(absolutized, name, state,
                                   gen_before=gen_before)
+            _note_chunklist_source(state, fresh=True, now=time.time())
             # Per-chunklist OK is too chatty during steady-state playback
             # (1-2 lines/sec from disk I/O). Errors / reconnects still log.
             self._send_body(payload, "application/vnd.apple.mpegurl")
@@ -1193,6 +1282,7 @@ def _make_handler(host: str, port: int, state: _State,
                 # Per-segment OK on tier 1 is the steady-state hot path
                 # (1+ line/sec). Skip the log; tier-2/3 fallbacks DO log
                 # since they signal something interesting.
+                _note_segment_progress(state, seg_name, time.time())
                 self._send_body(raw, ct or "video/mp4")
                 return
             except Exception as exc:
@@ -1226,6 +1316,7 @@ def _make_handler(host: str, port: int, state: _State,
                 try:
                     raw, ct = _fetch(fallback, state.headers)
                     _log(f"handler: segment OK tier2 name={seg_name!r}")
+                    _note_segment_progress(state, seg_name, time.time())
                     self._send_body(raw, ct or "video/mp4")
                     return
                 except Exception as exc:
@@ -1245,7 +1336,9 @@ def _make_handler(host: str, port: int, state: _State,
             if tier3_url:
                 try:
                     raw, ct = _fetch(tier3_url, state.headers)
-                    _log(f"handler: segment OK tier3 name={seg_name!r}")
+                    # 0.7.66: NOT media progress -- this is the LAST KNOWN
+                    # segment under a new name (the 12-03 frozen picture).
+                    _log(f"handler: segment OK tier3 name={seg_name!r} (stale, not progress)")
                     self._send_body(raw, ct or "video/mp4")
                     return
                 except Exception as exc:
@@ -1393,6 +1486,7 @@ def start_proxy(stream_url: str, room_url: str,
     _log(f"start_proxy: stream_url={redacted!r} room_url={room_url!r}")
 
     state = _State(stream_url=stream_url, headers=headers, re_resolve=re_resolve)
+    _set_window_prop(_STALE_CHUNKLIST_SINCE_KEY, "")   # 0.7.66: a new proxy starts fresh
     # Stash the absolutized master so we can rewrite to /chunklist?name=...
     # once we know the bound port.
     prefetch_absolutized = ""

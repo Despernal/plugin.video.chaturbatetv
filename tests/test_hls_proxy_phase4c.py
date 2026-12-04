@@ -1555,3 +1555,142 @@ def test_log_redact_passes_through_url_with_no_query_or_fragment() -> None:
 
     s = "https://chaturbate.com/alice/"
     assert _redact_url(s) == s
+
+
+# ---------------------------------------------------------------------------
+# 0.7.66 media-progress signal (the 2026-12-03 freeze): the proxy stamps
+# Window(10000) props the TV loop reads from its own process.
+#   chaturbatetv_media_progress_at     - a NEW segment was REALLY served (tier 1/2)
+#   chaturbatetv_stale_chunklist_since - feeding ISA a CACHED chunklist since T
+# Tier 3 serves the LAST KNOWN segment under a new name: bytes flow, the picture
+# does not move. It must never count as progress.
+# ---------------------------------------------------------------------------
+
+def _capture_props(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    from resources.lib import hls_proxy
+    seen: list[tuple[str, str]] = []
+    monkeypatch.setattr(hls_proxy, "_set_window_prop", lambda k, v: seen.append((k, v)))
+    return seen
+
+
+def test_note_segment_progress_new_name_counts_repeat_does_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    from resources.lib import hls_proxy
+    seen = _capture_props(monkeypatch)
+    st = hls_proxy._State(stream_url="https://x/m.m3u8", headers={})
+    assert hls_proxy._note_segment_progress(st, "seg_1_video.m4s", 100.0) is True
+    assert hls_proxy._note_segment_progress(st, "seg_1_video.m4s", 105.0) is False
+    assert st.last_new_seg_at == 100.0
+    assert seen == [(hls_proxy._MEDIA_PROGRESS_AT_KEY, "100.0")]
+
+
+def test_note_segment_progress_stamp_is_throttled_to_once_a_second(monkeypatch: pytest.MonkeyPatch) -> None:
+    from resources.lib import hls_proxy
+    seen = _capture_props(monkeypatch)
+    st = hls_proxy._State(stream_url="https://x/m.m3u8", headers={})
+    hls_proxy._note_segment_progress(st, "a_video_1.m4s", 100.0)
+    hls_proxy._note_segment_progress(st, "a_audio_1.m4s", 100.4)    # new, but inside 1s
+    hls_proxy._note_segment_progress(st, "a_video_2.m4s", 101.5)
+    assert [v for _k, v in seen] == ["100.0", "101.5"]
+    assert st.last_new_seg_at == 101.5
+
+
+def test_note_segment_progress_memory_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from resources.lib import hls_proxy
+    _capture_props(monkeypatch)
+    st = hls_proxy._State(stream_url="https://x/m.m3u8", headers={})
+    for i in range(500):
+        hls_proxy._note_segment_progress(st, f"seg_{i}_video.m4s", float(i))
+    assert len(st.served_seg_names) <= hls_proxy._SERVED_SEG_MEMORY
+
+
+def test_note_chunklist_source_cached_stamps_once_fresh_clears(monkeypatch: pytest.MonkeyPatch) -> None:
+    from resources.lib import hls_proxy
+    seen = _capture_props(monkeypatch)
+    st = hls_proxy._State(stream_url="https://x/m.m3u8", headers={})
+    hls_proxy._note_chunklist_source(st, fresh=True, now=99.0)      # healthy: no prop churn
+    hls_proxy._note_chunklist_source(st, fresh=False, now=100.0)
+    hls_proxy._note_chunklist_source(st, fresh=False, now=103.0)    # still stale: keep the ORIGINAL since
+    hls_proxy._note_chunklist_source(st, fresh=True, now=110.0)
+    assert seen == [(hls_proxy._STALE_CHUNKLIST_SINCE_KEY, "100.0"),
+                    (hls_proxy._STALE_CHUNKLIST_SINCE_KEY, "")]
+    assert st.stale_chunklist_since is None
+
+
+def test_segment_tier1_success_records_media_progress(
+    stub_cdn: tuple[str, _StubState], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import quote
+
+    from resources.lib import hls_proxy
+    seen = _capture_props(monkeypatch)
+    cdn_base, state = stub_cdn
+    state.set_response("/hls/abc/master.m3u8", _master_body())
+    state.set_response("/hls/abc/seg_9_video.m4s", b"REAL", content_type="video/mp4")
+    handle = hls_proxy.start_proxy(stream_url=f"{cdn_base}/hls/abc/master.m3u8",
+                                   room_url="https://chaturbate.com/alice/")
+    try:
+        u = f"http://{handle.host}:{handle.port}/segment?url={quote(cdn_base + '/hls/abc/seg_9_video.m4s', safe='')}"
+        with urlopen(u, timeout=5) as resp:
+            assert resp.read() == b"REAL"
+        assert handle._state.last_new_seg_at > 0
+        assert any(k == hls_proxy._MEDIA_PROGRESS_AT_KEY for k, _v in seen)
+    finally:
+        handle.stop()
+
+
+def test_segment_tier3_stale_bytes_are_NOT_media_progress(
+    stub_cdn: tuple[str, _StubState], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import quote
+
+    from resources.lib import hls_proxy
+    seen = _capture_props(monkeypatch)
+    cdn_base, state = stub_cdn
+    state.set_response("/hls/abc/master.m3u8", _master_body())
+    state.set_response("/hls/cdn-emergency/last_video_3.m4s", b"OLD", content_type="video/mp4")
+    handle = hls_proxy.start_proxy(stream_url=f"{cdn_base}/hls/abc/master.m3u8",
+                                   room_url="https://chaturbate.com/alice/")
+    try:
+        with handle._state.lock:
+            handle._state.latest_seg["chunklist_video_3"] = f"{cdn_base}/hls/cdn-emergency/last_video_3.m4s"
+            handle._state.reconnecting = True
+        t1 = f"{cdn_base}/hls/cdn-original/seg_xxx_video_3_42.m4s"
+        with urlopen(f"http://{handle.host}:{handle.port}/segment?url={quote(t1, safe='')}", timeout=5) as resp:
+            assert resp.read() == b"OLD"                       # tier 3 served...
+        assert handle._state.last_new_seg_at == 0.0            # ...but it is NOT progress
+        assert not any(k == hls_proxy._MEDIA_PROGRESS_AT_KEY for k, _v in seen)
+    finally:
+        handle.stop()
+
+
+def test_chunklist_cached_fallback_stamps_stale_then_fresh_fetch_clears_it(
+    stub_cdn: tuple[str, _StubState], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from resources.lib import hls_proxy
+    seen = _capture_props(monkeypatch)
+    cdn_base, state = stub_cdn
+    state.set_response("/hls/abc/master.m3u8", _master_body())
+    state.set_response("/hls/abc/chunklist_w12345_video.m3u8", _chunklist_body())
+    handle = hls_proxy.start_proxy(stream_url=f"{cdn_base}/hls/abc/master.m3u8",
+                                   room_url="https://chaturbate.com/alice/")
+    try:
+        with urlopen(handle.master_url, timeout=5) as resp:
+            master = resp.read().decode("utf-8")
+        cl_url = next(ln for ln in master.splitlines() if ln and not ln.startswith("#"))
+        with urlopen(cl_url, timeout=5) as resp:                  # fresh -> cached for later
+            resp.read()
+        with handle._state.lock:
+            handle._state.reconnecting = True                     # keep the bg refresh out of it
+        state.fail_path("/hls/abc/chunklist_w12345_video.m3u8")
+        with urlopen(cl_url, timeout=5) as resp:                  # upstream 502 -> CACHED body
+            resp.read()
+        stale = [v for k, v in seen if k == hls_proxy._STALE_CHUNKLIST_SINCE_KEY]
+        assert len(stale) >= 1 and stale[-1] != ""
+        assert handle._state.stale_chunklist_since is not None
+        state.unfail_path("/hls/abc/chunklist_w12345_video.m3u8")
+        with urlopen(cl_url, timeout=5) as resp:                  # fresh again -> cleared
+            resp.read()
+        stale = [v for k, v in seen if k == hls_proxy._STALE_CHUNKLIST_SINCE_KEY]
+        assert stale[-1] == "" and handle._state.stale_chunklist_since is None
+    finally:
+        handle.stop()

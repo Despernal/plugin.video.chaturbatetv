@@ -509,3 +509,75 @@ def test_watchdog_silent_when_not_wedged() -> None:
     assert watchdog_should_recover(progress_at=1000.0, now=1060.0, active=True,
                                    last_recover_at=None, threshold_s=150.0,
                                    backoff_s=90.0) is False
+
+
+# ---------------------------------------------------------------------------
+# is_media_stalled (0.7.66) - the 2026-12-03 freeze. CDN edge segment 502s +
+# "chunklist FAIL -> serving cached body" froze the picture for ~10 min while
+# Kodi said playing AND getTime() kept advancing, so is_progress_stalled never
+# fired. The proxy now stamps two Window props from ITS process: the last time a
+# NEW segment was really served (tier 1/2, never tier 3), and since when it has
+# been feeding ISA a CACHED chunklist. The TV loop judges them here.
+# ---------------------------------------------------------------------------
+
+PLAY = 1000.0
+
+
+def _ms(**kw: object) -> tuple[bool, str]:
+    from resources.lib.tv_classify import is_media_stalled
+    args: dict[str, object] = dict(media_progress_at=None, stale_chunklist_since=None,
+                                   play_start_at=PLAY, grace_from=PLAY, now=PLAY + 100.0,
+                                   is_paused=False)
+    args.update(kw)
+    return is_media_stalled(**args)  # type: ignore[arg-type]
+
+
+def test_media_stall_not_armed_before_the_first_new_segment_of_this_play() -> None:
+    assert _ms(media_progress_at=None) == (False, "")
+
+
+def test_media_stall_ignores_a_progress_stamp_from_the_previous_play() -> None:
+    # Window props persist across iters (the v0.7.53 lesson): a stamp older
+    # than this play's start must not arm the watchdog.
+    assert _ms(media_progress_at=PLAY - 5.0)[0] is False
+
+
+def test_media_stall_recent_new_segment_is_healthy() -> None:
+    assert _ms(media_progress_at=PLAY + 90.0)[0] is False
+
+
+def test_media_stall_fires_when_no_new_segment_for_the_window() -> None:
+    stalled, why = _ms(media_progress_at=PLAY + 60.0)     # 40s with no new segment
+    assert stalled is True and "no new segment" in why
+
+
+def test_media_stall_never_fires_while_paused() -> None:
+    assert _ms(media_progress_at=PLAY + 10.0, is_paused=True)[0] is False
+
+
+def test_media_stall_unpause_gets_a_fresh_window() -> None:
+    # paused until PLAY+95 -> grace_from moved; 5s since resume is not a stall
+    assert _ms(media_progress_at=PLAY + 10.0, grace_from=PLAY + 95.0)[0] is False
+
+
+def test_media_stall_cached_chunklist_past_the_cap_fires_even_with_recent_progress() -> None:
+    stalled, why = _ms(media_progress_at=PLAY + 95.0, stale_chunklist_since=PLAY + 60.0)
+    assert stalled is True and "cached chunklist" in why
+
+
+def test_media_stall_cached_chunklist_inside_the_cap_is_a_reconnect_bridge() -> None:
+    assert _ms(media_progress_at=PLAY + 95.0, stale_chunklist_since=PLAY + 85.0)[0] is False
+
+
+def test_media_stall_cached_chunklist_stamp_from_the_previous_play_is_ignored() -> None:
+    assert _ms(media_progress_at=PLAY + 95.0, stale_chunklist_since=PLAY - 50.0)[0] is False
+
+
+def test_media_stall_cached_chunklist_counts_only_unpaused_time() -> None:
+    assert _ms(media_progress_at=PLAY + 95.0, stale_chunklist_since=PLAY + 10.0,
+               grace_from=PLAY + 90.0)[0] is False
+
+
+def test_media_stall_12_03_shape_both_signals() -> None:
+    stalled, why = _ms(media_progress_at=PLAY + 40.0, stale_chunklist_since=PLAY + 45.0)
+    assert stalled is True and "cached chunklist" in why     # the cache cap names the cause first

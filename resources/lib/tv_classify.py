@@ -99,6 +99,60 @@ def decide_after_stop(
     return True
 
 
+def is_media_stalled(
+    *,
+    media_progress_at: float | None,
+    stale_chunklist_since: float | None,
+    play_start_at: float,
+    grace_from: float,
+    now: float,
+    is_paused: bool,
+    segment_stall_seconds: float = 30.0,
+    stale_chunklist_seconds: float = 30.0,
+) -> tuple[bool, str]:
+    """Detect a stream whose MEDIA stopped arriving, whatever getTime() says (0.7.66).
+
+    2026-12-03 17:17-17:27: CDN edge segment 502s plus the proxy's
+    "chunklist FAIL -> serving cached body" froze the picture for ~10 min
+    while Kodi reported playing and getTime() kept ADVANCING, so
+    ``is_progress_stalled`` never fired. hls_proxy (another process) now
+    stamps two Window(10000) props, read by tv_loop and judged here:
+
+    - ``media_progress_at``: wall-clock of the last NEW segment really served
+      (tier 1/2; tier 3 re-serves an old segment and never counts).
+    - ``stale_chunklist_since``: since when ISA has been fed a CACHED
+      chunklist (None = fresh). The cache is a reconnect bridge; past
+      ``stale_chunklist_seconds`` it is a frozen picture.
+
+    Rules (conservative, the v0.7.42 lesson):
+
+    - **Paused**: never stalled (the caller moves ``grace_from`` to now
+      while paused, so resume gets a fresh window).
+    - **Not armed** until a NEW segment arrived during THIS play
+      (``media_progress_at >= play_start_at``). Window props persist across
+      iters (the v0.7.53 lesson), and the never-started case stays with the
+      proxy's reconnect-and-give-up path, as for ``is_progress_stalled``.
+    - **Cached chunklist** for ``stale_chunklist_seconds`` of unpaused time
+      THIS play -> stalled.
+    - **No new segment** for ``segment_stall_seconds`` of unpaused time ->
+      stalled.
+
+    Returns ``(stalled, why)``; ``why`` is "" when not stalled.
+    """
+    if is_paused:
+        return False, ""
+    if media_progress_at is None or media_progress_at < play_start_at:
+        return False, ""
+    if stale_chunklist_since is not None and stale_chunklist_since >= play_start_at:
+        stale_for = now - max(stale_chunklist_since, grace_from)
+        if stale_for >= stale_chunklist_seconds:
+            return True, f"serving a cached chunklist for {stale_for:.0f}s (upstream playlist failing)"
+    quiet_for = now - max(media_progress_at, grace_from)
+    if quiet_for >= segment_stall_seconds:
+        return True, f"no new segment for {quiet_for:.0f}s"
+    return False, ""
+
+
 def is_progress_stalled(
     *,
     cur_position: float,
