@@ -586,7 +586,23 @@ _POOL_LOCK = threading.Lock()
 # (scheme, host, port) -> list of idle keep-alive connections.
 _POOL: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
 _POOL_MAX_IDLE = 4  # cap idle conns/host so rotated edges don't pile up
-_SSL_CTX = ssl.create_default_context()
+
+
+def _make_ssl_ctx() -> ssl.SSLContext:
+    """The TLS context for pooled edge connections.
+
+    v0.7.67: offer ALPN ``http/1.1``. ``http.client`` adds that extension only
+    when it builds its OWN context; passing ``create_default_context()`` (as
+    v0.7.61's pool does) sends a ClientHello with NO ALPN, and since
+    2026-12-11 the CDN answers every such handshake ``403 w3: Forbidden``.
+    http/1.1 ALONE: http.client cannot speak h2, so never offer it.
+    """
+    ctx = ssl.create_default_context()
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
+
+
+_SSL_CTX = _make_ssl_ctx()
 
 
 def _close_quiet(conn: http.client.HTTPConnection) -> None:
